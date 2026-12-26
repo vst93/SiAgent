@@ -44,6 +44,10 @@ type Descriptor struct {
 	Images bool `json:"images,omitempty"`
 	// Files reports support for downloaded document attachments.
 	Files bool `json:"files,omitempty"`
+	// OutboundFiles reports that the adapter can upload and send files to the
+	// member. Without it the platform keeps artifacts Web-only and tells the
+	// member where to find them instead of promising a delivery it cannot make.
+	OutboundFiles bool `json:"outbound_files,omitempty"`
 	// Priority orders adapters in the console so the recommended entry stays
 	// first; legacy adapters always sort last regardless.
 	Priority int `json:"priority,omitempty"`
@@ -61,6 +65,11 @@ type Config struct {
 	// A process adapter writes downloaded inbound media there and declares only
 	// the base file name, so images never travel inside a protocol frame.
 	MediaDir string `json:"media_dir,omitempty"`
+	// OutboxDir is the platform-owned staging directory for outbound files. The
+	// platform copies one artifact there per send and names it in Delivery.Files;
+	// the adapter reads it, uploads it and reports the vendor result. Bytes never
+	// travel inside a protocol frame.
+	OutboxDir string `json:"outbox_dir,omitempty"`
 }
 
 // IncomingImage is one image the adapter downloaded and decrypted for a single
@@ -86,6 +95,13 @@ type Incoming struct {
 	Files        []IncomingImage   `json:"files,omitempty"`
 	ReplyContext map[string]string `json:"reply_context"`
 }
+// DeliveryFile is one outbound artifact staged in Config.OutboxDir. File is a
+// base name inside that directory; Name is the member-visible file name.
+type DeliveryFile struct {
+	Name string `json:"name"`
+	Mime string `json:"mime,omitempty"`
+	File string `json:"file"`
+}
 type Delivery struct {
 	ID           string            `json:"id"`
 	InboxID      string            `json:"inbox_id"`
@@ -94,6 +110,10 @@ type Delivery struct {
 	Kind         string            `json:"kind"`
 	Part         int               `json:"part"`
 	ReplyContext map[string]string `json:"reply_context"`
+	// Files carries outbound artifacts for a kind "file" delivery. The platform
+	// stages them before Send and removes them afterwards; adapters must not
+	// keep the bytes or retry a send the platform already confirmed as unknown.
+	Files []DeliveryFile `json:"files,omitempty"`
 }
 type Result struct {
 	State   string `json:"state"`

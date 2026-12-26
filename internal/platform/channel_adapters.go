@@ -166,7 +166,11 @@ func (s *Server) syncChannelConnections(ctx context.Context) error {
 		if err := os.MkdirAll(mediaDir, 0700); err != nil {
 			mediaDir = ""
 		}
-		connection, err := provider.Open(ctx, channels.Config{ID: id, Provider: c.Provider, Version: c.Version, Values: c.Config, Secrets: secret, MediaDir: mediaDir}, func(ctx context.Context, in channels.Incoming) error { return s.receiveChannel(ctx, id, c.Version, in) })
+		outboxDir := filepath.Join(s.channelMediaDir(id), "outbox")
+		if err := os.MkdirAll(outboxDir, 0700); err != nil {
+			outboxDir = ""
+		}
+		connection, err := provider.Open(ctx, channels.Config{ID: id, Provider: c.Provider, Version: c.Version, Values: c.Config, Secrets: secret, MediaDir: mediaDir, OutboxDir: outboxDir}, func(ctx context.Context, in channels.Incoming) error { return s.receiveChannel(ctx, id, c.Version, in) })
 		if err != nil {
 			connection = &unavailableChannel{}
 		}

@@ -840,12 +840,12 @@ export function AgentWorkspace({
                             }}
                           />
                           允许此 Agent 使用本地工作区工具（read / write / edit /
-                          bash）
+                          bash / deliver_file）
                         </label>
                         {editor.policy.advanced_tools && (
                           <>
                             <p className="permission-notice">
-                              这些工具可以读写服务器文件并执行命令。工作目录约定不是操作系统沙箱；对外客服、纯知识库问答建议保持关闭。开启与关闭都会写入审计记录。
+                              这些工具可以读写服务器文件并执行命令，并可通过 deliver_file 把工作区文件作为产物发送给用户（Web 可直接下载，支持出站文件的渠道会收到文件消息）。工作目录约定不是操作系统沙箱；对外客服、纯知识库问答建议保持关闭。开启与关闭都会写入审计记录。
                             </p>
                             <label className="checkbox-label">
                               <input

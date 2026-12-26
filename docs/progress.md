@@ -625,3 +625,14 @@ Release workflow 的版本输入可留空，按最高有效版本标签递增补
 - [x] `-public-url` 允许带挂载前缀（仍拒绝查询串和片段）：同源校验用协议+主机，渠道回调地址与接口文档示例用完整地址，避免展示浏览器当前访问的内网地址。
 - [x] 就绪轮询容忍单次失败（连续两次才显示“正在恢复”），避免一次抖动让发送按钮长时间不可用。
 - [x] 测试：Go 覆盖 `/api/health` 就绪与起始状态、`public_url` 回传、带前缀的公开地址解析；浏览器测试新增“保留前缀的反向代理 + `-base-path /si`”整条链路（设置密码、保存模型、新建会话、发送并收到回答），并断言探测走 `/si/api/health`、没有任何请求把前缀解析两次。
+
+
+## 渠道产物文件出站（企微优先）
+
+- [x] 协议扩展：`Descriptor.outbound_files`、`Config.outbox_dir`、`Delivery.kind=file` 与 `Delivery.files`；产物字节不进 256 KiB 协议帧。
+- [x] Runtime 新增 `deliver_file` 工具与私有 `artifact_request` / `artifact_result` RPC，仅在工作区工具开启且会话可接收产物时注册；路径经平台二次校验（相对路径、拒绝 `..`、绝对路径与越界符号链接）。
+- [x] 平台将产物复制为 `origin=artifact` 的普通附件并关联助手消息，Web 会话历史直接可下载；schema 33 增加 `attachments.origin` 与 `channel_outbox.files`，1–32 自动迁移。
+- [x] 渠道回复在最终文本后逐个发送文件产物（`kind=file`），暂存到渠道 `outbox` 目录、发送后清理；失败只重试该文件，最终文本未确认时后续文件被阻断，归档/清理同步清除暂存。
+- [x] 企微智能机器人 worker：三步分片上传（512 KiB/片）→ `aibot_send_msg` 主动发送；PNG/JPEG/GIF ≤10 MiB 作为图片消息，其余为普通文件消息（≤20 MiB）；单聊 `chat_type=1`、群聊 `chat_type=2`；明确拒绝/结果不明分类沿用文本规则。
+- [x] 本地验证：Runtime `deliver_file` RPC 与工具可见性、企微 worker 分片上传/主动文件消息/群聊/拒绝/缺失文件、Go 产物登记与出站投递/越界拒绝/大小限制/渠道能力门控；全量 Go 与 Runtime 测试通过。
+- [ ] 真实企业微信成员实际收到文件消息、大小上限与群聊行为仍需真实环境验收。

@@ -8,6 +8,7 @@ import {
 } from "./context.js";
 import { randomUUID } from "node:crypto";
 import { knowledgeTools } from "./knowledge.js";
+import { artifactTools, type ArtifactFile } from "./artifacts.js";
 import {
   connectMCP,
   loadCapabilities,
@@ -122,12 +123,13 @@ const agentEnvironment = (value?: Record<string, string>) => {
     if (entry) env[key] = entry;
   return env;
 };
-const open = async (id: string, config = environmentModel, control?: Control, capabilityExtension?: Extension, codingTools?: Extension, shellEnv: Record<string, string> = {}) => {
+const open = async (id: string, config = environmentModel, control?: Control, capabilityExtension?: Extension, codingTools?: Extension, shellEnv: Record<string, string> = {}, artifactExtension?: Extension) => {
   const localRegistry = createRegistry();
   localRegistry.install(probe);
   // High-risk workspace tools are installed only for Agents that opted in; the
   // deployment kill switch is enforced by Go before the request is sent.
   if (codingTools) localRegistry.install(codingTools);
+  if (artifactExtension) localRegistry.install(artifactExtension);
   if (capabilityExtension) localRegistry.install(capabilityExtension);
   if (control) {
     control.guard = defineExtension({
@@ -264,6 +266,7 @@ type Request = {
   knowledge_ids?: string[];
   advanced_tools?: boolean;
   workspace?: string;
+  artifacts?: boolean;
   data?: { ok: boolean; result?: unknown; error?: string };
 };
 const knowledgePending = new Map<
@@ -303,6 +306,45 @@ function requestKnowledge(
       request_id: requestID,
       run_id: runID,
       data: { operation, input },
+    });
+  });
+}
+const artifactPending = new Map<
+  string,
+  (data: { ok: boolean; result?: unknown; error?: string }) => void
+>();
+function requestArtifact(
+  runID: string,
+  files: ArtifactFile[],
+  signal?: AbortSignal,
+): Promise<unknown> {
+  const requestID = "artifact-" + randomUUID();
+  const deadline = AbortSignal.any([
+    ...(signal ? [signal] : []),
+    AbortSignal.timeout(15000),
+  ]);
+  deadline.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      artifactPending.delete(requestID);
+      deadline.removeEventListener("abort", abort);
+    };
+    const abort = () => {
+      cleanup();
+      emit({ type: "artifact_cancel", request_id: requestID, run_id: runID });
+      reject(new Error("文件交付已取消或超时，未获得可确认的结果。"));
+    };
+    artifactPending.set(requestID, (data) => {
+      cleanup();
+      if (data.ok) resolve(data.result);
+      else reject(new Error(data.error ?? "文件交付暂不可用。"));
+    });
+    deadline.addEventListener("abort", abort, { once: true });
+    emit({
+      type: "artifact_request",
+      request_id: requestID,
+      run_id: runID,
+      data: { files },
     });
   });
 }
@@ -368,6 +410,18 @@ async function execute(req: Request, state: Active) {
   // configure() selects exactly the extensions and tool names it is given, so an
   // installed extension that is not listed here is never offered to the model.
   const codingTools = req.advanced_tools ? createCodingTools() : undefined;
+  // Delivering workspace files needs the workspace to exist; the platform only
+  // enables it for Agents that opted in to workspace tools and channels that
+  // accept outbound files, so the tool is never advertised otherwise.
+  const artifactExtension =
+    req.artifacts && req.advanced_tools && req.workspace
+      ? defineExtension({
+          name: "artifacts",
+          tools: artifactTools((files, signal) =>
+            requestArtifact(runID, files, signal),
+          ),
+        })
+      : undefined;
   try {
     if (req.advanced_tools && req.workspace)
       await mkdir(req.workspace, { recursive: true });
@@ -378,6 +432,7 @@ async function execute(req: Request, state: Active) {
       capabilities.extension,
       codingTools,
       shellEnv,
+      artifactExtension,
     );
     const conversation = await harness.root(ctx);
     state.conversation = conversation;
@@ -393,17 +448,22 @@ async function execute(req: Request, state: Active) {
           ((req.knowledge_ids ?? []).length > 0
             ? "Knowledge excerpts are the only evidence for factual claims. Cite every factual claim with its source link or [n] index from the returned sources. When retrieval returns nothing, say the material does not contain the answer and do not invent sources, numbers or quotations.\n"
             : "") +
+          (artifactExtension
+            ? "When you create a file the user should receive, call deliver_file with its workspace-relative path so it is delivered as an artifact. Only deliver files you produced or the user asked for; never deliver secrets, credentials or other Agents' files.\n"
+            : "") +
           capabilities.instructions,
         tools: [
           ...(req.probe_tool ? [add, pause] : []),
           ...capabilities.tools,
           ...(codingTools?.tools ?? []),
+          ...(artifactExtension?.tools ?? []),
         ],
         ...(req.advanced_tools && req.workspace ? { cwd: req.workspace } : {}),
         extensions: [
           ...(req.probe_tool ? [control.guard!, probe] : [control.guard!]),
           capabilities.extension,
           ...(codingTools ? [codingTools] : []),
+          ...(artifactExtension ? [artifactExtension] : []),
         ],
       },
       ctx,
@@ -743,6 +803,8 @@ async function dispatch(req: Request) {
     throw new Error("invalid_request");
   if (req.type === "knowledge_result") {
     if (req.data) knowledgePending.get(req.request_id)?.(req.data);
+  } else if (req.type === "artifact_result") {
+    if (req.data) artifactPending.get(req.request_id)?.(req.data);
   } else if (req.type === "mcp_test") {
     if (stopping || tests.size >= 4 || !req.mcp || !req.mcp_secret)
       throw new Error("invalid_mcp_test");
@@ -868,6 +930,7 @@ async function dispatch(req: Request) {
             typeof item.mime === "string" &&
             (item.kind === "image" ? typeof item.data === "string" : typeof item.text === "string"),
           ))) ||
+      (req.artifacts !== undefined && typeof req.artifacts !== "boolean") ||
       (req.probe_tool !== undefined && typeof req.probe_tool !== "boolean")
     )
       throw new Error("invalid_run");

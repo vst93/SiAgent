@@ -1,6 +1,6 @@
 import { WSClient, type WsFrame } from "@wecom/aibot-node-sdk";
 import { randomBytes } from "node:crypto";
-import { unlink, writeFile } from "node:fs/promises";
+import { readFile, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { serve } from "../frames.js";
@@ -22,6 +22,7 @@ export function runWorker(wsUrl?: string) {
   let client: WSClient | undefined;
   let connected = false;
   let mediaDir = "";
+  let outboxDir = "";
   const outstanding = new Set<string>();
   serve((frame, session) => {
     if (frame.type === "configure" && !client) {
@@ -38,6 +39,8 @@ export function runWorker(wsUrl?: string) {
       // downloaded pictures there so images never travel inside a protocol frame.
       if (typeof frame.config?.media_dir === "string")
         mediaDir = frame.config.media_dir;
+      if (typeof frame.config?.outbox_dir === "string")
+        outboxDir = frame.config.outbox_dir;
       const quiet = { debug() {}, info() {}, warn() {}, error() {} };
       client = new WSClient({
         botId: values.bot_id,
@@ -310,6 +313,10 @@ export function runWorker(wsUrl?: string) {
       result("retry");
       return;
     }
+    if (delivery?.kind === "file") {
+      await sendFile(id, delivery, result);
+      return;
+    }
     if (
       typeof delivery?.reply_context?.req_id !== "string" ||
       typeof delivery?.text !== "string" ||
@@ -337,6 +344,94 @@ export function runWorker(wsUrl?: string) {
         delivery.text,
         delivery.kind === "final",
       );
+      result("sent");
+    } catch (error) {
+      const code =
+        error && typeof error === "object" && "errcode" in error
+          ? (error as { errcode: unknown }).errcode
+          : undefined;
+      if (typeof code === "number" && Number.isInteger(code) && code !== 0)
+        result([-1, 45009].includes(code) ? "retry" : "failed", code);
+      else result("unknown");
+    }
+  }
+
+  // Upload one staged artifact and send it as an ordinary file message. The
+  // platform prepared the bytes in outbox_dir and removes them after this call;
+  // we never retry an ambiguous upload or send on our own, so the platform's
+  // delivery state stays authoritative. WeCom requires the user to have messaged
+  // the bot before a proactive send, which is always true for a reply.
+  async function sendFile(
+    id: string,
+    delivery: any,
+    result: (state: string, code?: number) => void,
+  ) {
+    const files = Array.isArray(delivery?.files) ? delivery.files : [];
+    const file = files[0];
+    const replyContext = delivery?.reply_context ?? {};
+    const target =
+      typeof replyContext.chat_id === "string" && replyContext.chat_id
+        ? replyContext.chat_id
+        : typeof replyContext.sender === "string"
+          ? replyContext.sender
+          : typeof delivery?.target === "string"
+            ? delivery.target
+            : "";
+    // WeCom's proactive send needs an explicit chat type: 1 is a userid (single
+    // chat), 2 is a group chatid. The platform records chat_id only for groups.
+    const chatType = typeof replyContext.chat_id === "string" && replyContext.chat_id ? 2 : 1;
+    if (
+      !file ||
+      typeof file.file !== "string" ||
+      !file.file ||
+      typeof file.name !== "string" ||
+      !file.name ||
+      file.file !== file.file.split(/[\\/]/).pop() ||
+      !outboxDir ||
+      !target
+    ) {
+      result("failed");
+      return;
+    }
+    let buffer: Buffer;
+    try {
+      buffer = await readFile(join(outboxDir, file.file));
+    } catch {
+      result("failed");
+      return;
+    }
+    if (buffer.length === 0 || buffer.length > 20 * 1024 * 1024) {
+      result("failed");
+      return;
+    }
+    const imageTypes: Record<string, string> = {
+      ".png": "image/png",
+      ".jpg": "image/jpeg",
+      ".jpeg": "image/jpeg",
+      ".gif": "image/gif",
+    };
+    const extension = /\.([A-Za-z0-9]+)$/.exec(file.name)?.[0]?.toLowerCase() ?? "";
+    // WeCom images are capped at 10 MB and only accept PNG/JPEG/GIF; anything
+    // else, including larger pictures, is delivered as an ordinary file.
+    const isImage =
+      Object.hasOwn(imageTypes, extension) && buffer.length <= 10 * 1024 * 1024;
+    const mediaType = isImage ? "image" : "file";
+    try {
+      const uploaded = await client!.uploadMedia(buffer, {
+        type: mediaType,
+        filename: file.name,
+      });
+      if (!uploaded?.media_id) {
+        result("unknown");
+        return;
+      }
+      // sendMessage passes the body through unchanged, so chat_type reaches the
+      // vendor frame; without it WeCom would try to read a userid as a group id.
+      await client!.sendMessage(target, {
+        chat_type: chatType,
+        msgtype: mediaType,
+        [mediaType]: { media_id: uploaded.media_id },
+      } as any);
       result("sent");
     } catch (error) {
       const code =

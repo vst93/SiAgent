@@ -58,6 +58,10 @@ async function fixture(t) {
       send({ tool_calls: [{ index: 0, id: 'bash-call-'+requests.length, type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command: 'printf "token=%s region=%s" "$API_TOKEN" "$REGION"' }) } }] });
       send({}, 'tool_calls'); res.end('data: [DONE]\n\n'); return;
     }
+    if (last?.content === 'deliver') {
+      send({ tool_calls: [{ index: 0, id: 'deliver-call-'+requests.length, type: 'function', function: { name: 'deliver_file', arguments: JSON.stringify({ files: [{ path: 'report.md' }] }) } }] });
+      send({}, 'tool_calls'); res.end('data: [DONE]\n\n'); return;
+    }
     if (last?.content === 'bash-tool') {
       send({ tool_calls: [{ index: 0, id: 'bash-call-'+requests.length, type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command: 'printf advanced-ok' }) } }] });
       send({}, 'tool_calls'); res.end('data: [DONE]\n\n'); return;
@@ -623,4 +627,27 @@ test('turn time survives tool rounds, later turns and restart without rewriting 
   assert.deepEqual(reopened.messages.find(m=>m.role==='user'),originalUser);
   assert.deepEqual(reopened.messages.filter(m=>m.role==='user')[1],currentUser);
   assert.match(reopened.messages.filter(m=>m.role==='user').at(-1).content[0].text,/2026-03-09T00:01:00Z/);
+});
+
+
+test('deliver_file is offered only with artifacts enabled and reaches the platform RPC', { timeout: 20000 }, async t => {
+  const f = await fixture(t);
+  const r = f.start();
+  await r.wait(e => e.type === 'ready');
+  const workspace = join(f.directory, 'workspaces', 'default');
+  await mkdir(workspace, { recursive: true });
+  await writeFile(join(workspace, 'report.md'), '# report');
+  // Without artifacts the tool is not advertised, even with workspace tools on.
+  r.send('start', { run_id: 'no-artifact', conversation_id: 'no-artifact', input: 'hello', advanced_tools: true, workspace });
+  assert.equal((await r.wait(terminal('no-artifact'))).type, 'run_completed');
+  assert.deepEqual((f.requests.at(-1).tools ?? []).map(tool => tool.function.name).sort(), ['bash', 'edit', 'read', 'write']);
+  // With artifacts the tool is listed and the platform answers the private RPC.
+  r.send('start', { run_id: 'deliver', conversation_id: 'deliver', input: 'deliver', advanced_tools: true, workspace, artifacts: true });
+  const request = await r.wait(e => e.type === 'artifact_request' && e.run_id === 'deliver');
+  assert.deepEqual(request.data.files, [{ path: 'report.md' }]);
+  r.send('artifact_result', { request_id: request.request_id, data: { ok: true, result: { ok: true, files: [{ id: 'a1', name: 'report.md', size: 8 }], message: 'ok' } } });
+  const done = await r.wait(terminal('deliver'));
+  assert.equal(done.type, 'run_completed');
+  assert.deepEqual((f.requests.at(-1).tools ?? []).map(tool => tool.function.name).sort(), ['bash', 'deliver_file', 'edit', 'read', 'write']);
+  assert.match(JSON.stringify(f.requests.at(-1).messages), /report\.md/);
 });

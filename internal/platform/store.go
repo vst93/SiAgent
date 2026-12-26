@@ -129,11 +129,14 @@ func (s *Store) migrate() error {
 	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if version > 32 {
-		return fmt.Errorf("platform database schema %d is newer than supported schema 32", version)
+	if version > 33 {
+		return fmt.Errorf("platform database schema %d is newer than supported schema 33", version)
+	}
+	if version == 33 {
+		return nil
 	}
 	if version == 32 {
-		return nil
+		return s.migrateArtifacts()
 	}
 	if version == 31 {
 		return s.migrateUsage()

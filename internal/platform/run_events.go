@@ -117,6 +117,9 @@ func (s *Server) HandleEvent(event agentruntime.Event) error {
 	if event.Type == "knowledge_request" || event.Type == "knowledge_cancel" {
 		return s.knowledgeRequest(event)
 	}
+	if event.Type == "artifact_request" || event.Type == "artifact_cancel" {
+		return s.artifactRequest(event)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if pending, ok := s.pendingTests[event.RequestID]; ok {

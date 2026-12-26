@@ -66,9 +66,11 @@ async function fixture(t) {
   await once(media, "listening");
   const mediaURL = `http://127.0.0.1:${media.address().port}/photo.png`;
   const stagingRoot = await mkdtemp(join(tmpdir(), "siagent-channel-media-"));
+  const outboxRoot = await mkdtemp(join(tmpdir(), "siagent-channel-outbox-"));
   const packets = [],
     sockets = [],
-    frames = [];
+    frames = [],
+    uploads = new Map();
   server.on("connection", (socket) => {
     sockets.push(socket);
     socket.on("message", (data) => {
@@ -90,6 +92,39 @@ async function fixture(t) {
             headers: frame.headers,
             errcode: frame.body.stream.content === "reject" ? 40013 : 0,
             errmsg: "fixture-private-secret must not leak",
+          }),
+        );
+      } else if (frame.cmd === "aibot_upload_media_init") {
+        uploads.set(frame.body.filename, {
+          totalChunks: frame.body.total_chunks,
+          chunks: new Map(),
+        });
+        socket.send(
+          JSON.stringify({
+            headers: frame.headers,
+            body: { upload_id: `upload-${frame.body.filename}` },
+            errcode: 0,
+          }),
+        );
+      } else if (frame.cmd === "aibot_upload_media_chunk") {
+        const upload = [...uploads.values()][0];
+        if (upload) upload.chunks.set(frame.body.chunk_index, frame.body.base64_data);
+        socket.send(
+          JSON.stringify({ headers: frame.headers, errcode: 0 }),
+        );
+      } else if (frame.cmd === "aibot_upload_media_finish") {
+        socket.send(
+          JSON.stringify({
+            headers: frame.headers,
+            body: { type: "file", media_id: "media-fixture", created_at: 1 },
+            errcode: 0,
+          }),
+        );
+      } else if (frame.cmd === "aibot_send_msg") {
+        socket.send(
+          JSON.stringify({
+            headers: frame.headers,
+            errcode: frame.body.chatid === "reject-chat" ? 40013 : 0,
           }),
         );
       } else if (frame.cmd === "ping")
@@ -138,6 +173,7 @@ async function fixture(t) {
     await new Promise((resolve) => server.close(resolve));
     await new Promise((resolve) => media.close(resolve));
     await rm(stagingRoot, { recursive: true, force: true });
+    await rm(outboxRoot, { recursive: true, force: true });
     assert.equal(stderr, "");
   });
   process.stdin.write(
@@ -151,6 +187,7 @@ async function fixture(t) {
         config: { bot_id: "fixture-bot" },
         secrets: { secret: "fixture-private-secret" },
         media_dir: stagingRoot,
+        outbox_dir: outboxRoot,
       },
     }) + "\n",
   );
@@ -165,6 +202,8 @@ async function fixture(t) {
     frames,
     packets,
     stagingRoot,
+    outboxRoot,
+    uploads,
     mediaURL,
     send: (value) =>
       process.stdin.write(JSON.stringify({ v: 1, ...value }) + "\n"),
@@ -538,4 +577,86 @@ test("direct documents and failed file references retain file identity", async (
   }
   assert.equal(messages.video.kind, "unsupported");
   for (const message of Object.values(messages)) assert(Buffer.byteLength(message.reply_context.media_diagnostic) <= 512);
+});
+
+test("WeCom outbound artifact uploads in chunks and sends a proactive file message", async (t) => {
+  const f = await fixture(t);
+  const { writeFile } = await import("node:fs/promises");
+  // A document larger than one 512 KiB chunk exercises the three-step upload.
+  const payload = Buffer.alloc(700 * 1024, 7);
+  await writeFile(join(f.outboxRoot, "artifact-1.bin"), payload);
+  const delivery = {
+    id: "file-delivery",
+    inbox_id: "inbox",
+    target: '["single","","member"]',
+    part: 0,
+    kind: "file",
+    text: "",
+    reply_context: {
+      req_id: "req-file",
+      chat_id: "",
+      sender: "member",
+      received_at: String(Date.now()),
+    },
+    files: [{ name: "季度报告.pdf", mime: "application/pdf", file: "artifact-1.bin" }],
+  };
+  f.send({ type: "send", id: "file-delivery", delivery });
+  const result = await waitUntil(() =>
+    f.frames.find((frame) => frame.type === "result" && frame.id === "file-delivery"),
+  );
+  assert.equal(result.result.state, "sent");
+  const init = f.packets.find((frame) => frame.cmd === "aibot_upload_media_init");
+  assert.equal(init.body.type, "file");
+  assert.equal(init.body.filename, "季度报告.pdf");
+  assert.equal(init.body.total_chunks, 2);
+  const chunks = f.packets.filter((frame) => frame.cmd === "aibot_upload_media_chunk");
+  assert.equal(chunks.length, 2);
+  const sent = f.packets.find((frame) => frame.cmd === "aibot_send_msg");
+  assert.equal(sent.body.chatid, "member");
+  assert.equal(sent.body.chat_type, 1);
+  assert.equal(sent.body.msgtype, "file");
+  assert.equal(sent.body.file.media_id, "media-fixture");
+  // Group replies use the group chatid and chat_type 2.
+  await writeFile(join(f.outboxRoot, "artifact-2.png"), pixelPNG);
+  const group = {
+    ...delivery,
+    id: "group-file",
+    target: '["group","room-1","member"]',
+    reply_context: { ...delivery.reply_context, chat_id: "room-1" },
+    files: [{ name: "截图.png", mime: "image/png", file: "artifact-2.png" }],
+  };
+  f.send({ type: "send", id: "group-file", delivery: group });
+  const groupResult = await waitUntil(() =>
+    f.frames.find((frame) => frame.type === "result" && frame.id === "group-file"),
+  );
+  assert.equal(groupResult.result.state, "sent");
+  const groupSent = f.packets.filter((frame) => frame.cmd === "aibot_send_msg").at(-1);
+  assert.equal(groupSent.body.chatid, "room-1");
+  assert.equal(groupSent.body.chat_type, 2);
+  assert.equal(groupSent.body.msgtype, "image");
+  assert.equal(groupSent.body.image.media_id, "media-fixture");
+  // A vendor rejection is definite; a missing staged file is never sent.
+  f.send({
+    type: "send",
+    id: "rejected-file",
+    delivery: {
+      ...delivery,
+      id: "rejected-file",
+      reply_context: { ...delivery.reply_context, chat_id: "reject-chat" },
+    },
+  });
+  const rejected = await waitUntil(() =>
+    f.frames.find((frame) => frame.type === "result" && frame.id === "rejected-file"),
+  );
+  assert.equal(rejected.result.state, "failed");
+  assert.equal(rejected.result.code, 40013);
+  f.send({
+    type: "send",
+    id: "missing-file",
+    delivery: { ...delivery, id: "missing-file", files: [{ name: "x.pdf", file: "absent.bin" }] },
+  });
+  const missing = await waitUntil(() =>
+    f.frames.find((frame) => frame.type === "result" && frame.id === "missing-file"),
+  );
+  assert.equal(missing.result.state, "failed");
 });

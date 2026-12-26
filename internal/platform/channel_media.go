@@ -324,7 +324,7 @@ func (s *Server) inboxStagedImages(inboxID string) ([]stagedImage, error) {
 // area of one channel. A closed adapter cannot be waiting for an answer and a
 // restart rejects every pending message, so nothing here can still be promoted.
 func (s *Server) resetChannelMedia(channelID string) {
-	for _, directory := range []string{s.channelAdapterDir(channelID), filepath.Join(s.channelMediaDir(channelID), "staged")} {
+	for _, directory := range []string{s.channelAdapterDir(channelID), filepath.Join(s.channelMediaDir(channelID), "staged"), filepath.Join(s.channelMediaDir(channelID), "outbox")} {
 		entries, err := os.ReadDir(directory)
 		if err != nil {
 			continue

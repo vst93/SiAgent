@@ -217,6 +217,12 @@ func (s *Server) dispatch() error {
 		if advanced {
 			request["workspace"] = filepath.Join(s.store.directory, "workspaces", snapshot.Agent.ID)
 		}
+		// The deliver_file tool is offered only when the workspace exists and the
+		// conversation can actually receive artifacts: Web always can, a channel
+		// only when its adapter declares outbound file support.
+		if advanced && s.conversationAcceptsArtifacts(conversationID) {
+			request["artifacts"] = true
+		}
 		if snapshot.KnowledgeIDs == nil {
 			snapshot.KnowledgeIDs = []string{}
 		}
@@ -402,4 +408,24 @@ func (s *Server) RunScheduler(ctx context.Context) error {
 			}
 		}
 	}
+}
+
+// conversationAcceptsArtifacts reports whether a run may deliver workspace
+// files to this conversation. Web conversations always can; a channel
+// conversation only when its adapter declares outbound file support, so the
+// model is never told it can send a file the transport cannot carry.
+func (s *Server) conversationAcceptsArtifacts(conversationID string) bool {
+	var channelID string
+	if err := s.store.db.QueryRow("SELECT channel_id FROM conversations WHERE id=?", conversationID).Scan(&channelID); err != nil {
+		return false
+	}
+	if channelID == "" {
+		return true
+	}
+	var provider string
+	if err := s.store.db.QueryRow("SELECT provider FROM channels WHERE id=?", channelID).Scan(&provider); err != nil {
+		return false
+	}
+	entry, ok := s.channelProviders.Get(provider)
+	return ok && entry.Descriptor().OutboundFiles
 }

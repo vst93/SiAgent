@@ -9,6 +9,7 @@ import (
 // downgradeSteps removes the artifacts of each migration, newest first. Index i
 // downgrades from version i+1 to i.
 var downgradeSteps = map[int]string{
+	33: `ALTER TABLE attachments DROP COLUMN origin; ALTER TABLE channel_outbox DROP COLUMN files;`,
 	32: `DROP TABLE run_usage;`,
 	31: `DROP INDEX IF EXISTS messages_conversation_created; DROP INDEX IF EXISTS messages_conversation_role;
  DROP INDEX IF EXISTS messages_run; DROP INDEX IF EXISTS channel_inbox_conversation_created;`,
@@ -42,7 +43,7 @@ var downgradeSteps = map[int]string{
 // for Open() to migrate forward again.
 func downgradeTo(t *testing.T, db *sql.DB, target int) {
 	t.Helper()
-	for version := 32; version > target; version-- {
+	for version := 33; version > target; version-- {
 		step, ok := downgradeSteps[version]
 		if !ok {
 			t.Fatalf("missing downgrade step for %d", version)
@@ -75,8 +76,8 @@ func TestUpgradeFromEveryRecentVersionPreservesData(t *testing.T) {
 			}
 			defer upgraded.Close()
 			var version int
-			if err := upgraded.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 32 {
-				t.Fatalf("expected schema 32, got %d (%v)", version, err)
+			if err := upgraded.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 33 {
+				t.Fatalf("expected schema 33, got %d (%v)", version, err)
 			}
 			var admin int
 			if err := upgraded.db.QueryRow("SELECT count(*) FROM admin").Scan(&admin); err != nil || admin != 1 {

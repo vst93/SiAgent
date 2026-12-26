@@ -116,6 +116,7 @@ const kindLabels: Record<string, string> = {
   hint: "处理中提示",
   draft: "作答进度",
   final: "最终回复",
+  file: "文件产物",
 };
 const note = (error: unknown) =>
   error instanceof Error ? error.message : "操作未完成，请稍后重试。";

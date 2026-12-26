@@ -17,7 +17,7 @@ func (s *Store) migrateChannelProviders() error {
  INSERT INTO channels SELECT id,'企微自建应用 '||corp_id||'/'||app_id,'wecom-app',corp_id||char(31)||app_id,json_object('corp_id',corp_id,'app_id',CAST(app_id AS TEXT)),agent_id,enabled,archived,secrets,version,verified FROM wecom_channels;
  INSERT INTO channel_sessions SELECT * FROM wecom_sessions;
  INSERT INTO channel_inbox(id,channel_id,msg_id,member,agent_id,content,fingerprint,state,error,run_id,conversation_id,created,finalized,hinted) SELECT id,channel_id,msg_id,member,agent_id,content,fingerprint,state,error,run_id,conversation_id,created,finalized,hinted FROM wecom_inbox;
- INSERT INTO channel_outbox SELECT * FROM wecom_outbox;
+ INSERT INTO channel_outbox(id,inbox_id,channel_id,member,kind,part,total,content,state,attempts,next_at,code,error,created) SELECT id,inbox_id,channel_id,member,kind,part,total,content,state,attempts,next_at,code,error,created FROM wecom_outbox;
  DROP TABLE wecom_outbox; DROP TABLE wecom_inbox; DROP TABLE wecom_sessions; DROP TABLE wecom_channels;
  CREATE INDEX channel_pending_inbox ON channel_inbox(state,created);
  CREATE INDEX channel_pending_outbox ON channel_outbox(state,next_at,created);

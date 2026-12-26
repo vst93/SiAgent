@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"siagent/internal/channels"
 	"strings"
 	"time"
@@ -276,6 +277,7 @@ const (
 	channelKindHint  = "hint"
 	channelKindDraft = "draft"
 	channelKindFinal = "final"
+	channelKindFile  = "file"
 )
 
 const channelAckText = "已收到你的消息，正在作答，请稍候…"
@@ -617,6 +619,10 @@ func (s *Server) prepareChannelReplies(ctx context.Context, now time.Time) error
 		}
 		if done {
 			_, err = tx.Exec("UPDATE channel_inbox SET finalized=1 WHERE id=?", i.id)
+			if err == nil && i.run != "" {
+				// Agent artifacts follow the final text as ordinary file messages.
+				err = s.queueChannelArtifacts(tx, i.id, i.channel, i.member, i.run, now.UnixMilli())
+			}
 			if err == nil {
 				// Unfinished stream messages are replaced by the final answer. Cancel
 				// the ones still waiting so an older text cannot overwrite it.
@@ -657,14 +663,14 @@ func (s *Server) ChannelTick(ctx context.Context, now time.Time) error {
 		s.mu.Unlock()
 		return err
 	}
-	_, err = s.store.db.ExecContext(ctx, "UPDATE channel_outbox AS o SET state='blocked',error='前一分段未确认成功，停止后续分段。' WHERE o.state IN ('pending','retry') AND EXISTS(SELECT 1 FROM channel_outbox p WHERE p.inbox_id=o.inbox_id AND p.kind=o.kind AND p.part<o.part AND p.state IN ('failed','unknown','blocked','cancelled'))")
+	_, err = s.store.db.ExecContext(ctx, "UPDATE channel_outbox AS o SET state='blocked',error='前一分段未确认成功，停止后续分段。' WHERE o.state IN ('pending','retry') AND EXISTS(SELECT 1 FROM channel_outbox p WHERE p.inbox_id=o.inbox_id AND ((p.kind=o.kind AND p.part<o.part) OR (o.kind='file' AND p.kind='final')) AND p.state IN ('failed','unknown','blocked','cancelled'))")
 	if err != nil {
 		s.mu.Unlock()
 		return err
 	}
-	var delivery, channel, member, text string
+	var delivery, channel, member, text, files string
 	var attempts int
-	err = s.store.db.QueryRowContext(ctx, "SELECT o.id,o.channel_id,o.member,o.content,o.attempts FROM channel_outbox o JOIN channels c ON c.id=o.channel_id WHERE c.enabled=1 AND c.archived=0 AND NOT EXISTS(SELECT 1 FROM channel_inbox i JOIN conversation_cleanup d ON d.conversation_id=i.conversation_id WHERE i.id=o.inbox_id) AND o.state IN ('pending','retry') AND o.next_at<=? AND NOT EXISTS(SELECT 1 FROM channel_outbox p WHERE p.inbox_id=o.inbox_id AND p.kind=o.kind AND p.part<o.part AND p.state<>'sent') ORDER BY o.created,o.rowid LIMIT 1", now.UnixMilli()).Scan(&delivery, &channel, &member, &text, &attempts)
+	err = s.store.db.QueryRowContext(ctx, "SELECT o.id,o.channel_id,o.member,o.content,o.attempts,o.files FROM channel_outbox o JOIN channels c ON c.id=o.channel_id WHERE c.enabled=1 AND c.archived=0 AND NOT EXISTS(SELECT 1 FROM channel_inbox i JOIN conversation_cleanup d ON d.conversation_id=i.conversation_id WHERE i.id=o.inbox_id) AND o.state IN ('pending','retry') AND o.next_at<=? AND NOT EXISTS(SELECT 1 FROM channel_outbox p WHERE p.inbox_id=o.inbox_id AND ((p.kind=o.kind AND p.part<o.part) OR (o.kind='file' AND p.kind='final')) AND p.state<>'sent') ORDER BY o.created,o.rowid LIMIT 1", now.UnixMilli()).Scan(&delivery, &channel, &member, &text, &attempts, &files)
 	if err == sql.ErrNoRows {
 		s.mu.Unlock()
 		return nil
@@ -691,6 +697,24 @@ func (s *Server) ChannelTick(ctx context.Context, now time.Time) error {
 	if err == nil {
 		err = json.Unmarshal([]byte(replyRaw), &reply)
 	}
+	// A file delivery carries staged artifacts instead of text. The staging copy
+	// is created before Send and removed afterwards regardless of the outcome.
+	var deliveryFiles []channels.DeliveryFile
+	var stagedPaths []string
+	if err == nil && kind == channelKindFile {
+		deliveryFiles, stagedPaths, err = s.stageOutboxFiles(channel, delivery, files)
+		if err != nil {
+			cancel()
+			persist, stop := context.WithTimeout(context.Background(), 2*time.Second)
+			defer stop()
+			_, updateErr := s.store.db.ExecContext(persist, "UPDATE channel_outbox SET state='failed',error=? WHERE id=?", err.Error(), delivery)
+			return updateErr
+		}
+		cancel()
+		// Uploading a 20 MiB file over a long connection takes longer than a text
+		// reply; keep the outer deadline generous but bounded.
+		sendCtx, cancel = context.WithTimeout(ctx, 90*time.Second)
+	}
 	s.channelConnections.Lock()
 	entry, ok := s.channelConnections.values[channel]
 	s.channelConnections.Unlock()
@@ -698,9 +722,12 @@ func (s *Server) ChannelTick(ctx context.Context, now time.Time) error {
 	if err != nil {
 		result = channels.Result{State: "failed", Message: "回复路由信息无效，未发送消息。"}
 	} else if ok && entry.version == c.Version {
-		result = entry.connection.Send(sendCtx, channels.Delivery{ID: delivery, InboxID: inbox, Target: member, Text: text, Kind: kind, Part: part, ReplyContext: reply})
+		result = entry.connection.Send(sendCtx, channels.Delivery{ID: delivery, InboxID: inbox, Target: member, Text: text, Kind: kind, Part: part, ReplyContext: reply, Files: deliveryFiles})
 	}
 	cancel()
+	for _, path := range stagedPaths {
+		_ = os.Remove(path)
+	}
 	attempts++
 	next := int64(0)
 	if result.State == "retry" {

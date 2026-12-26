@@ -76,7 +76,7 @@ type WebhookProvider interface {
 }
 ```
 
-`streaming: true` 表示可在同一消息 ID 下原地更新；`images: true` 表示能下载并暂存入站图片。`files: true` 表示能下载并暂存文档附件，三者都缺省为 `false`。
+`streaming: true` 表示可在同一消息 ID 下原地更新；`images: true` 表示能下载并暂存入站图片。`files: true` 表示能下载并暂存文档附件，`outbound_files: true` 表示能上传并发送平台产物文件，四者都缺省为 `false`。
 
 `id` 使用小写字母、数字与连字符，不能覆盖内置或其他已安装 ID。字段键使用小写字母、数字、下划线；最多 32 个字段。`identity_fields` 必须引用必填的普通配置字段，不能使用密钥。相同适配器的同一连接标识只允许一个未归档渠道。
 
@@ -100,7 +100,7 @@ stdin/stdout 使用一行一个 JSON 对象，每帧 `v:1`，最多 256 KiB。st
 {"v":1,"type":"configure","config":{"id":"channel-id","provider":"example-chat","version":1,"config":{"account":"account-id"},"secrets":{"token":"private-value"},"media_dir":"/data/channel-media/channel-id/inbox"}}
 ```
 
-`media_dir` 是平台为该渠道创建的私有上传目录，声明了 `images: true` 或 `files: true` 的适配器使用。平台在建立连接前清空它，并在渠道归档时再次清空；适配器只能在其中写入普通文件。
+`media_dir` 是平台为该渠道创建的私有上传目录，声明了 `images: true` 或 `files: true` 的适配器使用。`outbox_dir` 是出站产物暂存目录，声明了 `outbound_files: true` 的适配器使用：平台在每次文件投递前把文件写入其中并在发送后删除。平台在建立连接前清空两个目录，并在渠道归档时再次清空；适配器只能在其中写入普通文件。
 
 适配器初始化 SDK 并异步连接，发出：
 
@@ -149,9 +149,10 @@ stdin/stdout 使用一行一个 JSON 对象，每帧 `v:1`，最多 256 KiB。st
 
 ```json
 {"v":1,"type":"send","id":"delivery-id","delivery":{"id":"delivery-id","inbox_id":"inbox-id","target":"stable-conversation-scope","text":"回答","kind":"final","part":0,"reply_context":{"request_id":"opaque-vendor-context"}}}
+{"v":1,"type":"send","id":"file-id","delivery":{"id":"file-id","inbox_id":"inbox-id","target":"stable-conversation-scope","text":"","kind":"file","part":0,"reply_context":{"request_id":"opaque-vendor-context","chat_id":"","sender":"member"},"files":[{"name":"报告.pdf","mime":"application/pdf","file":"file-id-attachment.bin"}]}}
 ```
 
-`kind` 为 `ack`、`hint`、`draft` 或 `final`，`part` 从 0 起。`ack` 是收到消息后的即时确认，`draft` 是作答过程中持续更新的已生成内容，`hint` 是 30/90 秒的排队或处理中提示，三者都必须保持消息未结束；只有 `final` 结束消息。若支持更新同一条消息，可用 `inbox_id + part` 生成稳定流式 ID，使确认、进度、提示与最终回答复用同一条消息。平台已经持久化发送尝试；适配器只发起一次 SDK 业务请求。
+`kind` 为 `ack`、`hint`、`draft`、`final` 或 `file`，`part` 从 0 起。`file` 表示一个产物文件：`text` 为空，`files` 给出暂存在 `outbox_dir` 中的文件列表（`{name, mime, file}`，`file` 只是基名），适配器读取后上传并发送，发送结束由平台删除暂存副本。文件投递排在最终文本之后，只有最终文本确认成功才会尝试；每个文件独立重试，不重跑 Agent。`ack` 是收到消息后的即时确认，`draft` 是作答过程中持续更新的已生成内容，`hint` 是 30/90 秒的排队或处理中提示，三者都必须保持消息未结束；只有 `final` 结束消息。若支持更新同一条消息，可用 `inbox_id + part` 生成稳定流式 ID，使确认、进度、提示与最终回答复用同一条消息。平台已经持久化发送尝试；适配器只发起一次 SDK 业务请求。
 
 适配器在清单的 `provider` 中声明 `streaming: true` 才表示能在同一 ID 下原地更新同一条消息。声明后平台会按 Agent 配置发送即时确认与作答进度；未声明时只发送 `hint` 和 `final`，避免给每个问题增加一条独立消息。厂商对单条内容有字节上限或有效期时（例如企微流式消息约 10 分钟），适配器应自行按 `max_text_bytes` 拒绝超长内容，并在过期前切换到新的消息 ID。
 

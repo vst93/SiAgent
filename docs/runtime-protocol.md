@@ -110,6 +110,18 @@ Runtime 校验时间与时区，将时间说明和原输入保存为同一条 us
 企微回调、入站/出站、token 与发送状态全部由 Go 管理。后台接纳入站时复用 Web 的任务创建与配置冻结，仍使用同一个 `start` / 事件 / `run_released` 协议。Node 不持有企微 Secret，不直接回复成员，也不决定渠道路由。完成回复由 Go 根据权威运行终态生成持久化出站；发送不确定不会重新提交 `start`。会话永久记录 `channel_id`，Web 管理只读查看/取消任务，成员的新消息只能通过签名回调进入。
 
 
+## 产物文件私有 RPC
+
+`start.artifacts` 为 `true` 时（仅当 Agent 开启本地工作区工具且会话可接收产物：Web 会话或声明 `outbound_files` 的渠道适配器），Runtime 额外注册 `deliver_file` 工具。工具把模型给出的工作区相对路径列表通过私有 RPC 交给平台，平台再次解析并校验路径、大小与会话附件上限后复制文件并登记为附件，结果以 `artifact_result` 返回：
+
+```json
+{"v":1,"type":"artifact_request","request_id":"artifact-1","run_id":"run-1","data":{"files":[{"path":"report.md","name":"可选显示名"}]}}
+{"v":1,"type":"artifact_result","request_id":"artifact-1","data":{"ok":true,"result":{"ok":true,"files":[{"id":"attachment-id","name":"report.md","size":8}],"message":"文件已加入本轮回复"}}}
+{"v":1,"type":"artifact_cancel","request_id":"artifact-1","run_id":"run-1"}
+```
+
+`ok:false` 的 `error` 是可直接展示给模型的安全说明（路径越界、文件不存在、超出上限、未开启工作区工具、任务已结束等）。产物登记与助手消息附件关联在同一事务中完成；平台只接受仍处于运行中的任务，并限制单轮 8 个文件。该 RPC 不写入普通运行事件日志，也不复制文件正文到诊断。
+
 ## 显式会话清理
 
 新增 v1 控制请求 `conversation_delete`（请求 ID、conversation_id），返回 `conversation_deleted`（相同请求及会话 ID）或 `error`。该控制消息没有运行事件序号。Runtime 验证会话 ID，拒绝执行中或正在清理的会话，仅由 Runtime 删除自己的会话 SQLite/WAL/SHM 及内部 executions 记录，不触碰其他会话。

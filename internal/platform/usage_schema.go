@@ -38,7 +38,10 @@ func (s *Store) migrateUsage() error {
 	if _, err := tx.Exec(usageSchema); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return s.migrateArtifacts()
 }
 
 // recordRunUsage stores the provider-reported usage for one run. The row exists
